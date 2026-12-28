@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from homeassistant.components.sensor import (
@@ -369,6 +370,10 @@ class BmwCarDataVehicleSensor(BmwCarDataVehicleEntity, SensorEntity):
     @property
     def available(self) -> bool:
         """REST failures must not make unrelated MQTT entities unavailable."""
+        if self.entity_description.key == "battery_soc":
+            reading = self._battery_reading()
+            if reading is not None and reading[1] == "mqtt":
+                return super().available
         if self.coordinator.use_rest and self.entity_description.rest_key:
             data = self.coordinator.data or {}
             return data.get(CONF_REST_AVAILABLE_BY_VIN, {}).get(self._vin, False)
@@ -377,13 +382,14 @@ class BmwCarDataVehicleSensor(BmwCarDataVehicleEntity, SensorEntity):
     @property
     def native_value(self) -> str | int | float | None:
         """Return sensor state."""
+        if self.entity_description.key == "battery_soc":
+            reading = self._battery_reading()
+            return reading[0] if reading is not None else None
         rest_key = self.entity_description.rest_key
         if self.coordinator.use_rest and rest_key:
             data = self.coordinator.data or {}
             telematic = data.get(CONF_REST_DATA_BY_VIN, {}).get(self._vin, {})
             value = telematic.get(rest_key, {}).get("value")
-            if rest_key == REST_BATTERY_LEVEL:
-                return _to_float(value)
             return _extract_text_value(value)
 
         mappings = self.coordinator.data.get(CONF_MAPPINGS, []) if self.coordinator.data else []
@@ -415,6 +421,11 @@ class BmwCarDataVehicleSensor(BmwCarDataVehicleEntity, SensorEntity):
     @property
     def extra_state_attributes(self) -> dict[str, Any]:
         """Return extra state attributes."""
+        if self.entity_description.key == "battery_soc":
+            reading = self._battery_reading()
+            if reading is not None:
+                return {"vin": self._vin, "source": reading[1], "timestamp": reading[2]}
+            return {"vin": self._vin}
         rest_key = self.entity_description.rest_key
         if self.coordinator.use_rest and rest_key:
             data = self.coordinator.data or {}
@@ -425,6 +436,49 @@ class BmwCarDataVehicleSensor(BmwCarDataVehicleEntity, SensorEntity):
                 "timestamp": telematic.get(rest_key, {}).get("timestamp"),
             }
         return {"vin": self._vin}
+
+    def _battery_reading(self) -> tuple[float, str, Any] | None:
+        """Select the newest valid battery percentage from available sources."""
+        data = self.coordinator.data or {}
+        candidates: list[tuple[float, str, Any]] = []
+        if self.coordinator.use_rest and data.get(CONF_REST_AVAILABLE_BY_VIN, {}).get(
+            self._vin, False
+        ):
+            entry = data.get(CONF_REST_DATA_BY_VIN, {}).get(self._vin, {}).get(
+                REST_BATTERY_LEVEL, {}
+            )
+            value = _battery_percentage(entry.get("value"))
+            if value is not None:
+                candidates.append((value, "rest", entry.get("timestamp")))
+
+        telematic = data.get(CONF_TELEMATIC_DATA_BY_VIN, {}).get(self._vin, {})
+        if isinstance(telematic, dict):
+            valid_entries: dict[str, dict[str, Any]] = {}
+            mqtt_candidates: list[tuple[float, str, Any]] = []
+            for key, entry in telematic.items():
+                if not isinstance(key, str) or not isinstance(entry, dict):
+                    continue
+                if _find_battery_level_value({key: entry}) is None:
+                    continue
+                value = _battery_percentage(entry.get("value"))
+                if value is not None:
+                    valid_entries[key] = entry
+                    mqtt_candidates.append((value, "mqtt", entry.get("timestamp")))
+            preferred = _find_battery_level_value(valid_entries)
+            mqtt_candidates.sort(key=lambda candidate: candidate[0] != preferred)
+            candidates.extend(mqtt_candidates)
+
+        selected = None
+        selected_time = None
+        for candidate in candidates:
+            candidate_time = _parse_battery_timestamp(candidate[2])
+            if selected is None or (
+                candidate_time is not None
+                and (selected_time is None or candidate_time > selected_time)
+            ):
+                selected = candidate
+                selected_time = candidate_time
+        return selected
 
 
 def _find_numeric_telematic_value(
@@ -495,6 +549,8 @@ def _find_battery_level_value(telematic_data: dict[str, dict[str, Any]]) -> floa
             "vehicle.powertrain.electric.battery.chargeLevel",
             "vehicle.powertrain.highVoltageBattery.stateOfCharge",
             "vehicle.powertrain.highVoltageBattery.displayedSoc",
+            "vehicle.drivetrain.batteryManagement.header",
+            REST_BATTERY_LEVEL,
             "soc",
         ),
         excluded_terms=(
@@ -504,6 +560,27 @@ def _find_battery_level_value(telematic_data: dict[str, dict[str, Any]]) -> floa
             "auxiliary",
         ),
     )
+
+
+def _battery_percentage(value: Any) -> float | None:
+    """Return a valid battery percentage."""
+    if isinstance(value, bool):
+        return None
+    numeric = _to_float(value)
+    if numeric is not None and 0 <= numeric <= 100:
+        return numeric
+    return None
+
+
+def _parse_battery_timestamp(value: Any) -> datetime | None:
+    """Parse timezone-aware BMW timestamps for comparison."""
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.utcoffset() is not None else None
 
 
 def _find_text_telematic_value(

@@ -617,6 +617,119 @@ class RestTests(unittest.IsolatedAsyncioTestCase):
             set(self.coordinator.data[C.CONF_REST_DATA_BY_VIN][VIN]), set(C.REST_SENSOR_KEYS)
         )
 
+    async def test_battery_uses_newest_valid_reading_and_matching_attributes(self):
+        self.api.async_get_telematic_data.return_value[C.REST_BATTERY_LEVEL] = {
+            "value": "97", "timestamp": "2026-01-01T10:00:00Z",
+        }
+        await self.coordinator.async_refresh_rest()
+        self.stream.async_get_telematic_snapshot.return_value = {VIN: {
+            "vehicle.drivetrain.batteryManagement.header": {
+                "value": "83", "timestamp": "2026-01-01T11:30:00+01:00",
+            },
+            "soc": {"value": "90", "timestamp": "2026-01-01T10:15:00Z"},
+        }}
+        await self.coordinator.async_apply_stream_snapshot()
+        sensor = self.sensor("battery_soc")
+        self.assertEqual(sensor.native_value, 83)
+        self.assertEqual(sensor.extra_state_attributes["source"], "mqtt")
+        self.assertEqual(sensor.extra_state_attributes["timestamp"], "2026-01-01T11:30:00+01:00")
+
+        self.api.async_get_telematic_data.return_value[C.REST_BATTERY_LEVEL] = {
+            "value": "80", "timestamp": "2026-01-01T10:45:00Z",
+        }
+        await self.coordinator.async_manual_refresh_rest(VIN)
+        self.assertEqual(sensor.native_value, 80)
+        self.assertEqual(sensor.extra_state_attributes["source"], "rest")
+        self.assertEqual(sensor.extra_state_attributes["timestamp"], "2026-01-01T10:45:00Z")
+
+    async def test_battery_uses_mqtt_when_rest_fails_or_is_disabled(self):
+        self.api.async_get_telematic_data.side_effect = MODULES.api.BmwCarDataApiError("offline")
+        await self.coordinator.async_refresh_rest()
+        self.assertFalse(self.sensor("battery_soc").available)
+        self.stream.async_get_telematic_snapshot.return_value = {VIN: {
+            "vehicle.drivetrain.batteryManagement.header": {
+                "value": 0, "timestamp": "2026-01-01T10:00:00Z",
+            },
+        }}
+        await self.coordinator.async_apply_stream_snapshot()
+        sensor = self.sensor("battery_soc")
+        self.assertTrue(sensor.available)
+        self.assertEqual(sensor.native_value, 0)
+        self.assertEqual(sensor.extra_state_attributes["source"], "mqtt")
+        self.entry.options[C.CONF_USE_REST] = False
+        self.assertTrue(sensor.available)
+        self.assertEqual(sensor.native_value, 0)
+
+    async def test_battery_ignores_invalid_values_and_handles_missing_timestamps(self):
+        self.api.async_get_telematic_data.return_value[C.REST_BATTERY_LEVEL] = {
+            "value": "97", "timestamp": "invalid",
+        }
+        await self.coordinator.async_refresh_rest()
+        self.stream.async_get_telematic_snapshot.return_value = {VIN: {
+            "vehicle.drivetrain.batteryManagement.header": {
+                "value": "nan", "timestamp": "2026-01-01T11:00:00Z",
+            },
+        }}
+        await self.coordinator.async_apply_stream_snapshot()
+        sensor = self.sensor("battery_soc")
+        self.assertEqual(sensor.native_value, 97)
+        self.assertEqual(sensor.extra_state_attributes["source"], "rest")
+
+        for value in ("101", "-1", True, {"soc": 50}):
+            with self.subTest(value=value):
+                self.stream.async_get_telematic_snapshot.return_value[VIN][
+                    "vehicle.drivetrain.batteryManagement.header"
+                ]["value"] = value
+                await self.coordinator.async_apply_stream_snapshot()
+                self.assertEqual(sensor.native_value, 97)
+
+        self.stream.async_get_telematic_snapshot.return_value[VIN][
+            "vehicle.drivetrain.batteryManagement.header"
+        ]["value"] = "75"
+        await self.coordinator.async_apply_stream_snapshot()
+        self.assertEqual(sensor.native_value, 75)
+        self.assertEqual(sensor.extra_state_attributes["source"], "mqtt")
+
+    async def test_battery_ties_prefer_rest_and_mqtt_only_keeps_key_priority(self):
+        self.api.async_get_telematic_data.return_value[C.REST_BATTERY_LEVEL] = {
+            "value": "97", "timestamp": "2026-01-01T10:00:00Z",
+        }
+        await self.coordinator.async_refresh_rest()
+        self.stream.async_get_telematic_snapshot.return_value = {VIN: {
+            "soc": {"value": "70", "timestamp": "2026-01-01T11:00:00+01:00"},
+            "vehicle.drivetrain.batteryManagement.header": {
+                "value": "80", "timestamp": "2026-01-01T10:00:00Z",
+            },
+        }}
+        await self.coordinator.async_apply_stream_snapshot()
+        sensor = self.sensor("battery_soc")
+        self.assertEqual(sensor.native_value, 97)
+        self.assertEqual(sensor.extra_state_attributes["source"], "rest")
+        self.entry.options[C.CONF_USE_REST] = False
+        self.assertEqual(sensor.native_value, 80)
+        self.assertEqual(sensor.extra_state_attributes["source"], "mqtt")
+
+    async def test_battery_uses_timestamp_from_stream_payload(self):
+        self.api.async_get_telematic_data.return_value[C.REST_BATTERY_LEVEL] = {
+            "value": "97", "timestamp": "2026-01-01T10:00:00Z",
+        }
+        await self.coordinator.async_refresh_rest()
+        manager = MODULES.stream_manager.BmwCarDataStreamManager(
+            self.hass, entry=self.entry, token_manager=self.tokens,
+        )
+        self.stream.async_get_telematic_snapshot.return_value = manager._extract_telematic_updates(
+            f"account/{VIN}",
+            {
+                "timestamp": "2026-01-01T10:05:00Z",
+                "data": {"vehicle.drivetrain.batteryManagement.header": {"value": "84"}},
+            },
+        )
+        await self.coordinator.async_apply_stream_snapshot()
+        sensor = self.sensor("battery_soc")
+        self.assertEqual(sensor.native_value, 84)
+        self.assertEqual(sensor.extra_state_attributes["source"], "mqtt")
+        self.assertEqual(sensor.extra_state_attributes["timestamp"], "2026-01-01T10:05:00Z")
+
     async def test_total_remaining_range_uses_combined_mqtt_value_not_other_ranges(self):
         self.stream.async_get_telematic_snapshot.return_value = {VIN: {
             "vehicle.drivetrain.lastRemainingRange": {"value": "520.5", "unit": "km"},
@@ -896,14 +1009,15 @@ class RestTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.sensor("charging_status").native_value, "CHARGING")
         self.api.async_get_telematic_data.assert_not_awaited()
 
-    async def test_missing_and_null_rest_fields_never_fall_back_to_mqtt(self):
+    async def test_missing_rest_battery_falls_back_to_mqtt_but_charging_does_not(self):
         self.api.async_get_telematic_data.return_value = {C.REST_BATTERY_LEVEL: {"value": None}}
         await self.coordinator.async_refresh_rest()
         self.coordinator._telematic_cache_by_vin[VIN] = {
             "soc": {"value": "70"}, C.REST_CHARGING_STATUS: {"value": "CHARGING"},
         }
         self.coordinator.async_set_updated_data(self.coordinator._build_payload())
-        self.assertIsNone(self.sensor("battery_soc").native_value)
+        self.assertEqual(self.sensor("battery_soc").native_value, 70)
+        self.assertEqual(self.sensor("battery_soc").extra_state_attributes["source"], "mqtt")
         self.assertIsNone(self.sensor("charging_status").native_value)
 
     async def test_data_updates_do_not_reload_options_updates_do(self):

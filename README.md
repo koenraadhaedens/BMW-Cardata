@@ -77,6 +77,7 @@ descriptors where shown; unavailable items cannot be enabled.
 | Remaining fuel | `vehicle.drivetrain.fuelSystem.remainingFuel` |
 | Combined electric + fuel remaining range | `vehicle.drivetrain.lastRemainingRange` |
 | Electric remaining range | `vehicle.drivetrain.electricEngine.kombiRemainingElectricRange` |
+| Battery level | Battery state-of-charge attribute offered for your vehicle, for example `vehicle.drivetrain.batteryManagement.header` when it reports a numeric percentage |
 | Maximum battery energy | `vehicle.drivetrain.batteryManagement.maxEnergy` |
 | Charging activity | `vehicle.drivetrain.electricEngine.charging.status` (used by the MQTT Charging Active binary sensor, even with REST enabled) |
 | Vehicle lock status | `vehicle.cabin.door.lock.status` |
@@ -86,10 +87,9 @@ descriptors where shown; unavailable items cannot be enabled.
 | Sunroof overall status | `vehicle.cabin.sunroof.overallStatus` |
 | Current location (optional, for GPS tracker and coordinate sensors) | Enable both current-location latitude and longitude |
 
-For MQTT-only operation, also select the battery state-of-charge and charging
-status attributes offered for your vehicle. With REST enabled, Battery Level,
-Charging Status and Charging Method are fetched through the automatically selected
-or created REST container; stream selection does not control those REST readings.
+Select the battery state-of-charge and charging status attributes offered for
+your vehicle. With REST enabled, Battery Level can also use MQTT; Charging Status
+and Charging Method use the automatically selected or created REST container.
 
 The wildcard MQTT topic `#` receives the vehicles and attributes already enabled
 in BMW's portal; it does not enable additional data there. Sensors remain unknown
@@ -124,7 +124,8 @@ until BMW publishes their selected attributes, commonly after activity on the ca
 
 ## MQTT streaming
 
-The integration uses MQTT for all values except the three optional REST sensors:
+The integration uses MQTT for its sensors, with optional REST readings for battery
+level and charging:
 
 1. Open integration options in Home Assistant.
 2. The stream topic defaults to `#` (subscribed as `<gcid>/#`), discovering all vehicles
@@ -158,8 +159,13 @@ Existing entries authorized without `cardata:streaming:read` must be removed and
 3. Complete the reauthorization prompted by Home Assistant if your existing token
    lacks REST access. Existing entity IDs are preserved.
 
-Battery Level and Charging Status then use REST exclusively, and a Charging Method
-sensor is added. All other sensors, binary sensors and trackers continue to use MQTT.
+Battery Level selects the newest valid percentage from MQTT and available REST
+readings, and exposes the selected `source` and BMW `timestamp` as attributes.
+Timezone-aware timestamps take precedence over missing or invalid timestamps;
+when timestamps are equal or both cannot be compared, REST is preferred. If REST
+fails, a valid MQTT battery reading remains available. Charging Status uses REST
+exclusively, and a Charging Method sensor is added. All other sensors, binary sensors
+and trackers continue to use MQTT.
 Disable REST sensors to return to MQTT-only operation. Existing beta installations
 with a container ID automatically migrate to automatic selection, preserving their
 REST on/off setting, MQTT topic, entity IDs and request count. MQTT-only installations
@@ -182,16 +188,18 @@ listing request is needed. Additional vehicles consume additional data calls, bu
 share the same selected container. Discovery, creation and failed calls all count
 toward the integration's persisted local daily limit, which stops at
 50 requests, but cannot count requests made by other apps. HTTP 429 pauses REST until
-the next UTC day; MQTT continues normally. Failed REST reads mark only the REST
-sensors unavailable, and no immediate retries consume extra calls.
+the next UTC day; MQTT continues normally. Failed REST reads make the charging
+REST sensors unavailable; Battery Level remains available if MQTT has a valid
+reading. No immediate retries consume extra calls.
 
 REST readings are BMW's latest stored values, not live vehicle commands. Each REST
 sensor exposes the field's BMW timestamp. Successful readings and their availability
 are saved across restarts, so the two-hour cooldown does not leave REST sensors
-unavailable just because Home Assistant restarted. Failed readings remain unavailable
-until a successful refresh; old readings are not used to hide a connection or quota
+unavailable just because Home Assistant restarted. Failed REST readings are not used
+until a successful refresh; old REST readings do not hide a connection or quota
 failure. Existing installations without saved readings must wait for one successful
-refresh before this restoration is available. Missing values remain unknown.
+refresh before this restoration is available. Missing values remain unknown unless
+Battery Level has a valid MQTT reading.
 
 Each discovered vehicle has a **Refresh REST data** button when REST is enabled.
 Press it to fetch all three REST readings immediately for that vehicle, bypassing
