@@ -1,0 +1,33 @@
+name: Package release
+
+on:
+  pull_request:
+  release:
+    types: [published]
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Check out release
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.release.tag_name || github.sha }}
+          persist-credentials: false
+
+      - name: Package integration
+        run: |
+          git archive --format=zip --output="$GITHUB_WORKSPACE/bmw_cardata.zip" HEAD:custom_components/bmw_cardata
+          python -m zipfile -t "$GITHUB_WORKSPACE/bmw_cardata.zip"
+
+      - name: Upload release asset
+        if: github.event_name == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+        run: gh release upload "$RELEASE_TAG" "$GITHUB_WORKSPACE/bmw_cardata.zip"
